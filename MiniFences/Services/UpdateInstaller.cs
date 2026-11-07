@@ -174,12 +174,13 @@ public static class UpdateInstaller
                 var source = ResolveContainedPath(staging, relative);
                 var target = ResolveContainedPath(targetRoot, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                transaction.MarkChanged(relative);
                 File.Copy(source, target, overwrite: true);
             }
             foreach (var relative in staleFiles)
             {
                 var target = ResolveContainedPath(targetRoot, relative);
-                if (File.Exists(target)) File.Delete(target);
+                if (File.Exists(target)) { transaction.MarkChanged(relative); File.Delete(target); }
             }
             return transaction;
         }
@@ -300,6 +301,9 @@ public static class UpdateInstaller
         private readonly string _backupRoot;
         private readonly string[] _affected;
         private bool _finished;
+        private bool _backupComplete;
+        private readonly HashSet<string> _changed = new(StringComparer.OrdinalIgnoreCase);
+        public void MarkChanged(string relative) => _changed.Add(relative);
         public UpdateTransaction(string targetRoot, string backupRoot, string[] affected)
         {
             _targetRoot = targetRoot; _backupRoot = backupRoot; _affected = affected;
@@ -314,11 +318,13 @@ public static class UpdateInstaller
                 Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
                 File.Copy(target, backup, true);
             }
+            _backupComplete = true;
         }
         public void Rollback()
         {
             if (_finished) return;
-            foreach (var relative in _affected)
+            var failed = false;
+            foreach (var relative in _backupComplete ? _changed : Enumerable.Empty<string>())
             {
                 try
                 {
@@ -331,10 +337,10 @@ public static class UpdateInstaller
                     }
                     else if (File.Exists(target)) File.Delete(target);
                 }
-                catch (Exception ex) { AppLogger.LogException($"Update rollback failed for {relative}", ex); }
+                catch (Exception ex) { failed = true; AppLogger.LogException($"Update rollback failed for {relative}; backup retained at {_backupRoot}", ex); }
             }
             _finished = true;
-            TryDeleteDirectory(_backupRoot);
+            if (!failed) TryDeleteDirectory(_backupRoot);
         }
         public void Commit() { _finished = true; TryDeleteDirectory(_backupRoot); }
         public void Dispose() { if (!_finished) Rollback(); }

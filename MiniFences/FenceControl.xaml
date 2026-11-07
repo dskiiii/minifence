@@ -31,7 +31,7 @@
             <Separator />
             <MenuItem x:Name="RenameFenceMenuItem" Header="Rename Fence" Click="RenameFenceMenuItem_Click" />
             <MenuItem x:Name="ChooseFolderMenuItem" Header="Choose Folder..." Click="ChooseFolderMenuItem_Click" />
-            <MenuItem x:Name="OpenBoundFolderMenuItem" Header="Open Bound Folder" Click="OpenBoundFolderMenuItem_Click" />
+            <MenuItem x:Name="OpenBoundFolderMenuItem" Header="Open current folder in Explorer" Click="OpenBoundFolderMenuItem_Click" />
             <MenuItem x:Name="MovePageMenuItem" Header="Move to Page">
                 <MenuItem x:Name="MoveToPreviousPageMenuItem" Header="Previous Page" Click="MoveToPreviousPageMenuItem_Click" />
                 <MenuItem x:Name="MoveToNextPageMenuItem" Header="Next Page" Click="MoveToNextPageMenuItem_Click" />

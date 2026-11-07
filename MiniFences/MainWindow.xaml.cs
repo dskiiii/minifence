@@ -44,6 +44,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _shellDragLeaveTimer;
     private readonly DispatcherTimer _dragTargetClearTimer;
     private readonly DispatcherTimer _hotkeyPollTimer;
+    private readonly Func<bool> _mouseShortcutContextProbe;
     private bool _fenceHeaderDragActive;
     private readonly Forms.NotifyIcon _trayIcon;
     private readonly HashSet<string> _pendingAutoOrganizePaths = new(StringComparer.OrdinalIgnoreCase);
@@ -58,6 +59,7 @@ public partial class MainWindow : Window
     private Forms.ToolStripMenuItem? _exitMenuItem;
     private SettingsWindow? _settingsWindow;
     private AppConfig _config = new();
+    private bool _configurationImportPending;
     private bool _isExiting;
     private bool _fencesHidden;
     private readonly bool _openSettingsOnLoad;
@@ -132,6 +134,7 @@ public partial class MainWindow : Window
 
     public MainWindow(bool openSettingsOnLoad = false)
     {
+        _mouseShortcutContextProbe = () => IsDesktopMouseShortcutPoint(Forms.Cursor.Position);
         _openSettingsOnLoad = openSettingsOnLoad;
         var desktopHostModeOverride = Environment.GetEnvironmentVariable("MINIFENCES_DESKTOP_HOST_MODE");
         _useTopLevelDesktopCompatibilityMode =
@@ -141,6 +144,7 @@ public partial class MainWindow : Window
             $"OS={Environment.OSVersion.VersionString}; DesktopHostMode=" +
             $"{(_useTopLevelDesktopCompatibilityMode ? "TopLevelCompatibility" : "ExplorerChild")}");
         InitializeComponent();
+        KeyDown += MainWindow_FileClipboardKeyDown;
         TransferProgressBorder.IsVisibleChanged += (_, _) =>
             Dispatcher.BeginInvoke(UpdateDesktopWindowRegion, DispatcherPriority.Loaded);
         TransferProgressBorder.SizeChanged += (_, _) => UpdateDesktopWindowRegion();
@@ -258,6 +262,10 @@ public partial class MainWindow : Window
     {
         if (PresentationSource.FromVisual(this) is HwndSource source)
         {
+            // The desktop is one full-screen, per-pixel transparent surface.
+            // Software composition avoids large GPU staging buffers for this
+            // mostly static window; settings and dialogs retain their default renderer.
+            source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
             source.AddHook(WndProc);
             AppLogger.Log("Window hit-test hook installed for transparent desktop pass-through.");
         }
@@ -2811,6 +2819,7 @@ public partial class MainWindow : Window
 
     private void SyncAllFenceLayouts()
     {
+        if (_configurationImportPending) return;
         foreach (var fence in Workspace.Children.OfType<FenceControl>())
         {
             fence.SyncConfigFromLayout();
@@ -3007,7 +3016,7 @@ public partial class MainWindow : Window
 
     private async Task CheckForUpdatesAsync(bool interactive)
     {
-        if (_updateCheckInProgress || _isExiting) return;
+        if ((!interactive && !_config.EnableAutomaticUpdates) || _updateCheckInProgress || _isExiting) return;
         _updateCheckInProgress = true;
         if (_checkForUpdatesMenuItem is not null) _checkForUpdatesMenuItem.Enabled = false;
         try
@@ -3860,32 +3869,44 @@ public partial class MainWindow : Window
         }
 
         var keyboardDesktopContext = IsDesktopShortcutContextActive();
+        bool? mouseDesktopContext = null;
         PollHotkeyEdge(_previousPageGesture, ref _previousPageHotkeyWasDown, HotkeyPreviousPage,
-            IsMouseButtonKey(_previousPageGesture?.Key ?? 0)
-                ? IsDesktopMouseShortcutPoint(Forms.Cursor.Position)
-                : keyboardDesktopContext);
+            keyboardDesktopContext, ref mouseDesktopContext);
         PollHotkeyEdge(_nextPageGesture, ref _nextPageHotkeyWasDown, HotkeyNextPage,
-            IsMouseButtonKey(_nextPageGesture?.Key ?? 0)
-                ? IsDesktopMouseShortcutPoint(Forms.Cursor.Position)
-                : keyboardDesktopContext);
-        PollHotkeyEdge(_toggleTopmostGesture, ref _toggleTopmostHotkeyWasDown, HotkeyToggleTopmost);
+            keyboardDesktopContext, ref mouseDesktopContext);
+        PollHotkeyEdge(_toggleTopmostGesture, ref _toggleTopmostHotkeyWasDown, HotkeyToggleTopmost,
+            keyboardDesktopContext, ref mouseDesktopContext);
         for (var index = 0; index < _directPageGestures.Length; index += 1)
             PollHotkeyEdge(_directPageGestures[index], ref _directPageHotkeysWereDown[index], HotkeyDirectPageBase + index,
-                IsMouseButtonKey(_directPageGestures[index]?.Key ?? 0)
-                    ? IsDesktopMouseShortcutPoint(Forms.Cursor.Position)
-                    : keyboardDesktopContext);
+                keyboardDesktopContext, ref mouseDesktopContext);
     }
 
-    private void PollHotkeyEdge(HotkeyGesture? gesture, ref bool wasDown, int hotkeyId, bool allowed = true)
+    private void PollHotkeyEdge(HotkeyGesture? gesture, ref bool wasDown, int hotkeyId,
+        bool keyboardDesktopContext, ref bool? mouseDesktopContext)
     {
+        var pageShortcut = IsPageHotkeyId(hotkeyId);
+        var mouseButton = IsMouseButtonKey(gesture?.Key ?? 0);
+        var isDown = (!pageShortcut || mouseButton || keyboardDesktopContext) && IsHotkeyDown(gesture);
+        var allowed = !pageShortcut || IsPolledPageHotkeyAllowed(
+            isDown, mouseButton, keyboardDesktopContext,
+            ref mouseDesktopContext, _mouseShortcutContextProbe);
         if (!allowed)
         {
             wasDown = false;
             return;
         }
-        var isDown = IsHotkeyDown(gesture);
         if (isDown && !wasDown) ActivateHotkey(hotkeyId, "physical-state polling");
         wasDown = isDown;
+    }
+
+    internal static bool IsPolledPageHotkeyAllowed(bool combinationDown, bool mouseButton,
+        bool keyboardDesktopContext, ref bool? mouseDesktopContext, Func<bool> probeMouseContext)
+    {
+        if (!combinationDown) return false;
+        if (!mouseButton) return keyboardDesktopContext;
+        // Window enumeration is needed only for an active mouse shortcut.
+        // Share it within this poll, but recheck next time as windows can move.
+        return mouseDesktopContext ??= probeMouseContext();
     }
 
     private static bool IsHotkeyDown(HotkeyGesture? gesture) =>
@@ -7010,13 +7031,9 @@ public partial class MainWindow : Window
 
         try
         {
-            if (!Directory.Exists(fence.FolderPath))
-            {
-                throw new DirectoryNotFoundException(_loc.T("BoundFolderMissing"));
-            }
+            if (!new FolderItemService().TryOpenCurrentFolder(fence, out var error))
+                throw new IOException(error);
 
-            OpenShellPath(fence.FolderPath);
-            AppLogger.Log($"Opened Fence folder from settings: {fence.FolderPath}");
         }
         catch (Exception ex)
         {
@@ -7066,6 +7083,63 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void MainWindow_FileClipboardKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Handled || Keyboard.Modifiers != ModifierKeys.Control ||
+            Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase ||
+            e.Key is not (Key.C or Key.X or Key.V)) return;
+        if (e.Key != Key.V && _selectedLoosePaths.Count == 0) return;
+        e.Handled = true;
+        try
+        {
+            if (e.Key != Key.V)
+            {
+                FileClipboardService.Write(_selectedLoosePaths.Where(p => !FolderItemService.IsShellNamespacePath(p)).ToArray(), e.Key == Key.X);
+                return;
+            }
+            var content = FileClipboardService.Read(System.Windows.Clipboard.GetDataObject());
+            if (content.Paths.Length == 0) return;
+            var result = await _actionHistoryService.ExecuteFileTransferAsync("粘贴到桌面", new FolderItemService(), content.Paths,
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), content.Cut ? FolderTransferOperation.Move : FolderTransferOperation.Copy);
+            if (content.Cut) FileClipboardService.CompleteCut(content.Paths, result.Moves?.Select(m => m.SourcePath) ?? []);
+            await Dispatcher.InvokeAsync(() => {}, DispatcherPriority.Background);
+            RefreshFenceContents();
+            if (result.MovedPaths.Count > 0)
+            {
+                ClearAllItemSelections();
+                foreach (var path in result.MovedPaths) _selectedLoosePaths.Add(path);
+                UpdateLooseIconSelectionVisuals();
+            }
+            if (result.Errors.Count > 0) System.Windows.MessageBox.Show(this, string.Join(Environment.NewLine, result.Errors), "MiniFences");
+        }
+        catch (Exception ex) { System.Windows.MessageBox.Show(this, ex.Message, "MiniFences"); }
+    }
+
+    internal bool AutomaticUpdatesEnabled => _config.EnableAutomaticUpdates;
+    internal void SetAutomaticUpdates(bool enabled)
+    {
+        _config.EnableAutomaticUpdates = enabled;
+        SaveConfigWithWarning();
+    }
+    internal void ExportConfiguration(string path)
+    {
+        SyncAllFenceLayouts();
+        _configService.ExportConfiguration(_config, path);
+    }
+    internal void ImportConfiguration(string path)
+    {
+        if (FolderItemService.HasActiveTransfers)
+            throw new InvalidOperationException(_loc.IsChinese ? "请等待文件传输完成后再导入。" : "Wait for file transfers to finish before importing.");
+        var imported = _configService.ReadConfigurationBackup(path);
+        SyncAllFenceLayouts();
+        var backupPath = Path.Combine(Path.GetDirectoryName(_configService.ConfigPath)!,
+            $"before-import-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.json");
+        _configService.ExportConfiguration(_config, backupPath);
+        _configService.Save(imported);
+        _configurationImportPending = true;
+        _config = imported;
+        RequestApplicationRestart();
+    }
     internal void SettingsCheckForUpdates() => _ = CheckForUpdatesAsync(interactive: true);
 
     private FenceConfig? FindFence(string fenceId)

@@ -455,8 +455,9 @@
                             <ComboBoxItem Tag="Equal" Content="Equal widths" />
                         </ComboBox>
                     </Grid>
+                    <Expander x:Name="AdvancedTabsExpander" Header="Advanced appearance" Margin="0,0,0,14"><StackPanel>
                     <Grid Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="170" /><ColumnDefinition Width="360" /></Grid.ColumnDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="170" /><ColumnDefinition Width="360" /></Grid.ColumnDefinitions>
                         <TextBlock x:Name="TabSelectionStyleLabel" Text="Selected tab" VerticalAlignment="Center" />
                         <ComboBox x:Name="TabSelectionStyleComboBox" Grid.Column="1" SelectionChanged="TabSettings_Changed">
                             <ComboBoxItem Tag="Fill" Content="White background" />
@@ -502,6 +503,7 @@
                             </ComboBoxItem>
                         </ComboBox>
                     </Grid>
+</StackPanel></Expander>
                     <CheckBox x:Name="EnableTabCreationCheckBox" Content="Enable creating tabs" Click="TabSettings_Changed" Margin="170,0,0,10" />
                     <CheckBox x:Name="ConfirmTabCreationCheckBox" Content="Confirm before creating tabs" Click="TabSettings_Changed" Margin="170,0,0,10" />
                     <CheckBox x:Name="HoverSwitchTabsCheckBox" Content="Switch tabs on hover" Click="TabSettings_Changed" Margin="170,0,0,26" />
@@ -524,9 +526,11 @@
                     <CheckBox x:Name="EnableRollupCheckBox" Content="Enabled" Click="RollupSettings_Changed" Margin="0,0,0,10" />
                     <CheckBox x:Name="DoubleClickRollupCheckBox" Content="Double-click the Fence title to roll up" Click="RollupSettings_Changed" Margin="0,0,0,10" />
                     <CheckBox x:Name="AutoEdgeRollupCheckBox" Content="Automatically roll up at the top or bottom screen edge" Click="RollupSettings_Changed" Margin="0,0,0,10" />
+<Expander x:Name="AdvancedRollupExpander" Header="Advanced edge behavior" Margin="0,0,0,14"><StackPanel>
                     <CheckBox x:Name="AllowBottomEdgeRollupCheckBox" Content="Allow roll-up at the bottom screen edge" Click="RollupSettings_Changed" Margin="22,0,0,10" />
                     <CheckBox x:Name="BottomDockTitleCheckBox" Content="Keep the title bar at the bottom when docked there" Click="RollupSettings_Changed" Margin="22,0,0,10" />
                     <CheckBox x:Name="TopDockTitleAtBottomOnExpandCheckBox" Content="Move the title bar to the bottom when a top-docked Fence expands" Click="RollupSettings_Changed" Margin="22,0,0,10" />
+</StackPanel></Expander>
                     <CheckBox x:Name="ClickTitleExpandCheckBox" Content="Click the title to expand" Click="RollupSettings_Changed" Margin="0,0,0,10" />
                     <CheckBox x:Name="HoverTitleExpandCheckBox" Content="Hover over the title to expand" Click="RollupSettings_Changed" Margin="0,0,0,18" />
                     <TextBlock x:Name="RollupPreviewTitle" Style="{StaticResource GroupTitle}" Text="Interactive preview" />
@@ -740,6 +744,11 @@
                     </ComboBox>
                     <TextBlock x:Name="StartupTitle" Style="{StaticResource GroupTitle}" Text="Startup" />
                     <CheckBox x:Name="StartWithWindowsCheckBox" Content="Start MiniFences with Windows" FontSize="15" Click="StartWithWindowsCheckBox_Click" Margin="0,0,0,26" />
+                    <CheckBox x:Name="AutomaticUpdatesCheckBox" Content="Automatically check for updates" Click="AutomaticUpdatesCheckBox_Click" Margin="0,0,0,12" />
+                    <WrapPanel Margin="0,0,0,12">
+                        <Button x:Name="ExportConfigurationButton" Content="Export settings and current layout" Click="ExportConfigurationButton_Click" />
+                        <Button x:Name="ImportConfigurationButton" Content="Import settings and current layout" Click="ImportConfigurationButton_Click" />
+                    </WrapPanel>
                     <Button x:Name="CheckForUpdatesButton" Content="Check for updates" HorizontalAlignment="Left" Padding="14,6" Margin="0,0,0,26" Click="CheckForUpdatesButton_Click" />
                     <TextBlock x:Name="GridSnappingTitle" Style="{StaticResource GroupTitle}" Text="Grid snapping" />
                     <Grid Width="520" HorizontalAlignment="Left" Margin="0,0,0,22">

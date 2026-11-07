@@ -51,6 +51,23 @@ public sealed class FolderItemService
         _startProcess = startProcess ?? throw new ArgumentNullException(nameof(startProcess));
     }
 
+    internal static string GetCurrentFolder(MiniFences.Models.FenceConfig config)
+    {
+        if (config.IsDesktopGroup || string.IsNullOrWhiteSpace(config.PortalCurrentPath)) return config.FolderPath;
+        try
+        {
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(config.FolderPath));
+            var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(config.PortalCurrentPath));
+            var relative = Path.GetRelativePath(root, current);
+            return relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                ? current : root;
+        }
+        catch { return config.FolderPath; }
+    }
+
+    internal bool TryOpenCurrentFolder(MiniFences.Models.FenceConfig config, out string? error) =>
+        TryOpen(new MiniFences.Models.FolderItem { FullPath = GetCurrentFolder(config) }, out error);
+
     public IReadOnlyList<FolderItem> LoadItems(string folderPath)
     {
         return TryLoadItems(folderPath, out var items, out _)
@@ -152,6 +169,10 @@ public sealed class FolderItemService
 
     private static async Task<ImageSource?> LoadShellIconOnStaAsync(string path, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        // Cached Shell bitmaps are frozen and can be reused without creating an STA thread.
+        var cached = ShellIconProvider.TryGetCachedIcon(path);
+        if (cached != null) return cached;
         var completion = new TaskCompletionSource<ImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
@@ -249,9 +270,11 @@ public sealed class FolderItemService
 
         try
         {
-            items = Directory.EnumerateFileSystemEntries(folderPath)
-                .Where(ShouldShowItem)
-                .Select(CreateItem)
+            // Windows directory enumeration already supplies attributes, timestamps and size.
+            // Keep that snapshot instead of querying each path again for every display field.
+            items = new DirectoryInfo(folderPath).EnumerateFileSystemInfos()
+                .Where(info => ShouldShowItem(info.FullName, info.Attributes))
+                .Select(info => CreateItem(Path.Combine(folderPath, info.Name), info))
                 .OrderByDescending(item => item.Kind == "Folder")
                 .ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
                 .ToList();
@@ -269,7 +292,13 @@ public sealed class FolderItemService
         }
     }
 
-    private static bool ShouldShowItem(string path)
+    internal static bool ShouldShowItem(string path)
+    {
+        try { return ShouldShowItem(path, File.GetAttributes(path)); }
+        catch { return false; }
+    }
+
+    private static bool ShouldShowItem(string path, FileAttributes attributes)
     {
         var name = Path.GetFileName(path);
         if (string.Equals(name, "desktop.ini", StringComparison.OrdinalIgnoreCase) ||
@@ -278,20 +307,10 @@ public sealed class FolderItemService
             return false;
         }
 
-        try
-        {
-            var attributes = File.GetAttributes(path);
-            if (attributes.HasFlag(FileAttributes.Hidden) || attributes.HasFlag(FileAttributes.System))
-            {
-                return false;
-            }
-        }
-        catch
-        {
+        if ((attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
             return false;
-        }
 
-        return !Directory.Exists(path) || !AutoOrganizerService.IsManagedRootFolder(path);
+        return (attributes & FileAttributes.Directory) == 0 || !AutoOrganizerService.IsManagedRootFolder(path);
     }
 
     public bool TryOpen(FolderItem item, out string? error)
@@ -446,7 +465,7 @@ public sealed class FolderItemService
                 }
 
                 var sourceParent = NormalizeDirectoryPath(Path.GetDirectoryName(fullSource) ?? "");
-                if (operation != FolderTransferOperation.Link &&
+                if (operation == FolderTransferOperation.Move &&
                     string.Equals(sourceParent, fullDestination, StringComparison.OrdinalIgnoreCase))
                 {
                     AppLogger.Log($"Move skipped because source is already in destination: {fullSource}");
@@ -716,27 +735,21 @@ public sealed class FolderItemService
             }
 
             var targetPath = BuildRenameTargetPath(item.FullPath, sanitizedName);
-            if (string.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(targetPath), StringComparison.Ordinal))
             {
                 renamedPath = item.FullPath;
                 error = null;
                 return true;
             }
 
-            if (File.Exists(targetPath) || Directory.Exists(targetPath))
+            var caseOnly = string.Equals(item.FullPath, targetPath, StringComparison.OrdinalIgnoreCase);
+            if (!caseOnly && (File.Exists(targetPath) || Directory.Exists(targetPath)))
             {
                 error = "Destination already exists.";
                 return false;
             }
 
-            if (Directory.Exists(item.FullPath))
-            {
-                Directory.Move(item.FullPath, targetPath);
-            }
-            else
-            {
-                File.Move(item.FullPath, targetPath);
-            }
+            MoveFileSystemEntrySafely(item.FullPath, targetPath);
 
             renamedPath = targetPath;
             error = null;
@@ -797,8 +810,13 @@ public sealed class FolderItemService
 
     private static FolderItem CreateItem(string path)
     {
-        var isDirectory = Directory.Exists(path);
-        var info = isDirectory ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
+        var info = Directory.Exists(path) ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
+        return CreateItem(path, info);
+    }
+
+    private static FolderItem CreateItem(string path, FileSystemInfo info)
+    {
+        var isDirectory = info is DirectoryInfo;
         var extension = Path.GetExtension(path);
         return new FolderItem
         {
@@ -811,7 +829,7 @@ public sealed class FolderItemService
             Size = isDirectory ? 0 : ((FileInfo)info).Length,
             // Shell icon handlers can block indefinitely. Use a managed placeholder for the
             // initial frame and replace it with the real icon from the bounded background pass.
-            Icon = ShellIconProvider.TryGetCachedIcon(path) ??
+            Icon = ShellIconProvider.TryGetCachedIcon(path, info) ??
                    (isDirectory ? FolderPlaceholderIcon : FilePlaceholderIcon)
         };
     }
@@ -1009,6 +1027,23 @@ public sealed class FolderItemService
 
     internal static void MoveFileSystemEntrySafely(string sourcePath, string destinationPath)
     {
+        if (string.Equals(sourcePath, destinationPath, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(sourcePath, destinationPath, StringComparison.Ordinal))
+        {
+            var temporary = GetSourceQuarantinePath(sourcePath);
+            var directory = Directory.Exists(sourcePath);
+            if (directory) Directory.Move(sourcePath, temporary); else File.Move(sourcePath, temporary);
+            try
+            {
+                if (directory) Directory.Move(temporary, destinationPath); else File.Move(temporary, destinationPath);
+            }
+            catch
+            {
+                if (directory) Directory.Move(temporary, sourcePath); else File.Move(temporary, sourcePath);
+                throw;
+            }
+            return;
+        }
         if (PathsUseSameRoot(sourcePath, destinationPath))
         {
             if (Directory.Exists(sourcePath)) Directory.Move(sourcePath, destinationPath);
@@ -1419,6 +1454,8 @@ public sealed class FolderItemService
     {
         private static readonly ConcurrentDictionary<string, ImageSource> IconCache = new(StringComparer.OrdinalIgnoreCase);
         private const int MaximumCachedIcons = 512;
+        private static readonly object SharedBitmapGate = new();
+        private static readonly Dictionary<string, WeakReference<BitmapSource>> SharedBitmaps = new(StringComparer.Ordinal);
         private const uint ShgfiIcon = 0x000000100;
         private const uint ShgfiLargeIcon = 0x000000000;
         private const uint ShgfiUseFileAttributes = 0x000000010;
@@ -1437,9 +1474,9 @@ public sealed class FolderItemService
             return icon;
         }
 
-        public static ImageSource? TryGetCachedIcon(string path)
+        public static ImageSource? TryGetCachedIcon(string path, FileSystemInfo? info = null)
         {
-            var cacheKey = GetCacheKey(path);
+            var cacheKey = info is null ? GetCacheKey(path) : GetCacheKey(path, info);
             return IconCache.TryGetValue(cacheKey, out var cached) ? cached : null;
         }
 
@@ -1482,10 +1519,13 @@ public sealed class FolderItemService
             try
             {
                 var info = Directory.Exists(path) ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
-                return $"{Path.GetFullPath(path)}|{info.LastWriteTimeUtc.Ticks}|{(info is FileInfo file ? file.Length : 0)}";
+                return GetCacheKey(path, info);
             }
             catch { return Path.GetFullPath(path); }
         }
+
+        private static string GetCacheKey(string path, FileSystemInfo info) =>
+            $"{Path.GetFullPath(path)}|{info.LastWriteTimeUtc.Ticks}|{(info is FileInfo file ? file.Length : 0)}";
 
         public static string? GetDisplayName(string parsingName) =>
             GetShellNamespaceInfo(parsingName, includeIcon: false, includeInfoTip: false).DisplayName;
@@ -1638,6 +1678,14 @@ public sealed class FolderItemService
                 using var bitmap = icon.ToBitmap();
                 using var stream = new MemoryStream();
                 bitmap.Save(stream, ImageFormat.Png);
+                // Match the complete image data, not the extension: custom icons and
+                // overlays must remain distinct. Weak references do not keep unused images alive.
+                var imageKey = Convert.ToHexString(SHA256.HashData(stream.GetBuffer().AsSpan(0, (int)stream.Length)));
+                lock (SharedBitmapGate)
+                {
+                    if (SharedBitmaps.TryGetValue(imageKey, out var entry) && entry.TryGetTarget(out var shared))
+                        return shared;
+                }
                 stream.Position = 0;
                 var source = new BitmapImage();
                 source.BeginInit();
@@ -1645,7 +1693,15 @@ public sealed class FolderItemService
                 source.StreamSource = stream;
                 source.EndInit();
                 source.Freeze();
-                return HasVisiblePixels(source) ? source : null;
+                if (!HasVisiblePixels(source)) return null;
+                lock (SharedBitmapGate)
+                {
+                    if (SharedBitmaps.TryGetValue(imageKey, out var entry) && entry.TryGetTarget(out var shared))
+                        return shared;
+                    if (SharedBitmaps.Count >= MaximumCachedIcons) SharedBitmaps.Clear();
+                    SharedBitmaps[imageKey] = new WeakReference<BitmapSource>(source);
+                }
+                return source;
             }
             catch
             {

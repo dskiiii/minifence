@@ -152,7 +152,7 @@ public sealed class ActionHistoryService
         var originalPath = item.FullPath;
         var succeeded = service.TryRenameItem(item, newName, out renamedPath, out error);
         if (succeeded && !string.IsNullOrWhiteSpace(renamedPath) &&
-            !PathsEqual(originalPath, renamedPath)) RecordRename(originalPath, renamedPath);
+            !string.Equals(originalPath, renamedPath, StringComparison.Ordinal)) RecordRename(originalPath, renamedPath);
         return succeeded;
     }
 
@@ -287,7 +287,7 @@ public sealed class ActionHistoryService
     {
         lock (_gate)
         {
-            _document = new ActionJournalDocument();
+            _document.Transactions.RemoveAll(item => item.Status is not ("Pending" or "InProgress"));
             Save();
         }
     }
@@ -346,7 +346,7 @@ public sealed class ActionHistoryService
         var restored = 0;
         foreach (var entry in transaction.Entries.AsEnumerable().Reverse())
         {
-            if (entry.Status == "Undone") continue;
+            if (entry.Status != "Completed") continue;
             var source = entry.SourcePath;
             var destination = entry.DestinationPath;
             if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(destination)) continue;
@@ -355,7 +355,7 @@ public sealed class ActionHistoryService
                 errors.Add($"{Path.GetFileName(destination)}：当前位置不存在。");
                 continue;
             }
-            if (File.Exists(source) || Directory.Exists(source))
+            if ((File.Exists(source) || Directory.Exists(source)) && !PathsEqual(source, destination))
             {
                 errors.Add($"{Path.GetFileName(source)}：原位置已有同名项目，未覆盖。");
                 continue;
@@ -394,7 +394,7 @@ public sealed class ActionHistoryService
         var restored = 0;
         foreach (var entry in transaction.Entries.AsEnumerable().Reverse())
         {
-            if (entry.Status == "Undone") continue;
+            if (entry.Status != "Completed") continue;
             var destination = entry.DestinationPath;
             if (string.IsNullOrWhiteSpace(destination)) continue;
             if (!File.Exists(destination) && !Directory.Exists(destination))
@@ -591,7 +591,7 @@ public sealed class ActionHistoryService
             .Where(item => item.Status is not ("Pending" or "InProgress"))
             .Where(item => item.CreatedAtUtc >= cutoff)
             .Where(item => item.ActionType != "FileMove" ||
-                           item.Entries.Any(entry => !PathsEqual(entry.SourcePath, entry.DestinationPath)))
+                           item.Entries.Any(entry => !string.Equals(entry.SourcePath, entry.DestinationPath, StringComparison.Ordinal)))
             .OrderByDescending(item => item.CreatedAtUtc)
             .Take(MaxTransactions)
             .OrderBy(item => item.CreatedAtUtc)

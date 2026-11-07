@@ -6,6 +6,8 @@ public sealed class FolderItem : System.ComponentModel.INotifyPropertyChanged
     private string _fullPath = "";
     private string _toolTip = "";
     private System.Windows.Media.ImageSource? _icon;
+    // Load state belongs to this item, so leaving a folder does not retain its paths.
+    internal bool HasLoadedShellIcon { get; set; }
     public string Name
     {
         get => _name;

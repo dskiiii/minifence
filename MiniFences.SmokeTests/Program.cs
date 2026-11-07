@@ -10,10 +10,12 @@ using MiniFences.Services;
 var root = Path.Combine(Path.GetTempPath(), "MiniFencesSmokeTests", Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 Environment.SetEnvironmentVariable("MINIFENCES_LOG_PATH", Path.Combine(root, "logs", "app.log"));
+if (args.Contains("--software-rendering"))
+    System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
 try
 {
-    if (args.Contains("--shell-desktop-check"))
+    if (args.Contains("--shell-desktop-check") || args.Contains("--shell-desktop-reset"))
     {
         Exception? failure = null;
         var probe = new Thread(() =>
@@ -21,6 +23,17 @@ try
             try
             {
                 Assert(ShellDesktopView.TryGetVisible(out var visible), "Desktop Shell visibility must be readable.");
+                if (args.Contains("--shell-desktop-reset"))
+                {
+                    try
+                    {
+                        Assert(ShellDesktopView.TrySetVisible(!visible), "Shell visibility transition must succeed.");
+                    }
+                    finally
+                    {
+                        Assert(ShellDesktopView.TrySetVisible(visible), "Original desktop visibility must be restored.");
+                    }
+                }
                 for (var attempt = 0; attempt < 3; attempt++)
                 {
                     Assert(ShellDesktopView.TrySetVisible(visible), "Repeated Shell visibility updates must succeed.");
@@ -39,6 +52,11 @@ try
     }
     Assert(AppLogger.LogPath.StartsWith(root, StringComparison.OrdinalIgnoreCase),
         "Smoke-test diagnostics must be isolated from the user's production log.");
+    ReviewRegressionTests.Run(root);
+    EverydayOperationTests.Run(root);
+    FolderEnumerationTests.Run(root);
+    IconMemoryTests.Run(root);
+    HotkeyPollingTests.Run();
     TestConfigRoundTrip(root);
     TestDefaultConfig(root);
     TestManualDropOwnership();
@@ -106,6 +124,18 @@ finally
 
 static void TestStartupExecutableResolution()
 {
+    const string installedCommand = "\"C:\\Installed\\MiniFences.exe\" --background";
+    const string testCommand = "\"C:\\Test Build\\MiniFences.exe\" --background";
+    Assert(!StartupService.ShouldRefreshStartupCommand(installedCommand, testCommand, _ => true),
+        "Running another portable copy must not replace a valid startup installation.");
+    Assert(StartupService.ShouldRefreshStartupCommand(installedCommand, testCommand, _ => false),
+        "A moved installation must repair its missing executable startup path.");
+    Assert(!StartupService.ShouldRefreshStartupCommand(installedCommand, installedCommand, _ => false),
+        "In-place updates must leave their unchanged startup command alone.");
+    Assert(!StartupService.ShouldRefreshStartupCommand("", testCommand, _ => false),
+        "Launching an application must not enable disabled startup.");
+    Assert(!StartupService.ShouldRefreshStartupCommand("\"C:\\Windows\\powershell.exe\" -Command test", testCommand, _ => false),
+        "Indirect development launchers must not be silently replaced.");
     const string entryAssembly = @"C:\MiniFences\MiniFences.dll";
     const string appHost = @"C:\MiniFences\MiniFences.exe";
     var resolved = StartupService.ResolveStartupCommand(
@@ -222,6 +252,35 @@ static void TestShellIconLoading(string root)
         .GetAwaiter().GetResult();
     Assert(loadedIcon is System.Windows.Media.Imaging.BitmapSource,
         "Shell file-association icons must load as a real bitmap on the STA icon worker.");
+    System.Windows.Media.ImageSource? reused = null;
+    service.LoadIconsAsync([item], (_, icon) => reused = icon, CancellationToken.None).GetAwaiter().GetResult();
+    Assert(ReferenceEquals(loadedIcon, reused), "Cached icon loading must reuse the existing frozen bitmap.");
+    Assert(reused is System.Windows.Freezable { IsFrozen: true },
+        "Cached icons must be frozen so background workers can safely reuse them.");
+    File.WriteAllBytes(archive, [1, 2, 3]);
+    Assert(!ReferenceEquals(service.LoadAssignedItems([archive]).Single().Icon, reused),
+        "Changing a file must invalidate its path cache entry before loading its current Shell icon.");
+    System.Windows.Media.ImageSource? refreshed = null;
+    service.LoadIconsAsync([item], (_, icon) => refreshed = icon, CancellationToken.None).GetAwaiter().GetResult();
+    Assert(refreshed is System.Windows.Media.Imaging.BitmapSource,
+        "Changed files must load their current Shell icon; identical image data may be shared.");
+    for (var index = 0; index < 40; index++)
+        File.WriteAllText(Path.Combine(area, $"mixed-{index}.txt"), "icon test");
+    var mixedItems = service.LoadAssignedItems(Directory.GetFiles(area));
+    var received = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+    service.LoadIconsAsync(mixedItems, (entry, icon) =>
+    {
+        Assert(icon is System.Windows.Media.Imaging.BitmapSource { IsFrozen: true },
+            "Mixed cached and uncached icon loads must all return usable frozen bitmaps.");
+        received.AddOrUpdate(entry.FullPath, 1, (_, count) => count + 1);
+    }, CancellationToken.None).GetAwaiter().GetResult();
+    Assert(received.Count == mixedItems.Count && received.Values.All(count => count == 1),
+        "Mixed cached and uncached icon loads must not skip or duplicate callbacks.");
+    using var canceled = new CancellationTokenSource(); canceled.Cancel();
+    var called = false;
+    try { service.LoadIconsAsync([item], (_, _) => called = true, canceled.Token).GetAwaiter().GetResult(); }
+    catch (OperationCanceledException) { }
+    Assert(!called, "Cached icon loading must still respect cancellation.");
 }
 
 static void TestDragHintPlacement()
@@ -813,6 +872,7 @@ static void TestLargeFolderVirtualization(string root)
     Exception? failure = null;
     var thread = new Thread(() =>
     {
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
         System.Windows.Window? window = null;
         FenceControl? fence = null;
         try
@@ -827,11 +887,91 @@ static void TestLargeFolderVirtualization(string root)
             });
             window = new System.Windows.Window { Width = 400, Height = 350, Content = fence, ShowInTaskbar = false };
             window.Show();
-            fence.LoadFolderItems();
+            WaitForFolderLoad(fence);
             window.UpdateLayout();
             Assert(fence.LoadedItemsForTesting.Count == 600, "Large Folder Portal must load every item.");
             Assert(fence.RealizedItemCountForTesting > 0 && fence.RealizedItemCountForTesting < 80,
                 "Large Folder Portal must virtualize off-screen item containers.");
+            var view = (System.Windows.Controls.ListView)fence.FindName("ItemsList");
+            var overlay = (System.Windows.Controls.Border)fence.FindName("ExpandedItemLabelOverlay");
+            void FlushSelection() => Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+            for (var change = 0; change < 100; change++) view.SelectedIndex = change % 3;
+            view.SelectedIndex = 2;
+            FlushSelection();
+            Assert(view.SelectedItems.Count == 1 && ReferenceEquals(overlay.DataContext, view.Items[2]) &&
+                overlay.Visibility == System.Windows.Visibility.Visible &&
+                view.ItemContainerGenerator.ContainerFromIndex(2) is System.Windows.Controls.ListViewItem selectedRow &&
+                Equals(selectedRow.Tag, "SingleSelectedIcon"),
+                "Coalesced selection presentation must show the final single selection and filename.");
+            var batchPaths = fence.LoadedItemsForTesting.Take(400).Select(item => item.FullPath).ToArray();
+            fence.SelectPastedItems(batchPaths);
+            Assert(view.SelectedItems.Count == 400, "Batch selection must become available synchronously for subsequent file commands.");
+            FlushSelection();
+            Assert(overlay.Visibility == System.Windows.Visibility.Collapsed &&
+                view.ItemContainerGenerator.ContainerFromIndex(0) is System.Windows.Controls.ListViewItem batchRow &&
+                Equals(batchRow.Tag, "Icons") && batchRow.IsSelected,
+                "Batch selection must hide the single-file overlay and retain multi-selection highlights.");
+            view.SelectedIndex = 1;
+            FlushSelection();
+            Assert(overlay.Visibility == System.Windows.Visibility.Visible && ReferenceEquals(overlay.DataContext, view.Items[1]),
+                "Returning from batch to single selection must display the newly selected filename.");
+            view.SelectedItems.Clear();
+            FlushSelection();
+            Assert(overlay.Visibility == System.Windows.Visibility.Collapsed &&
+                view.ItemContainerGenerator.ContainerFromIndex(1) is System.Windows.Controls.ListViewItem clearedRow &&
+                Equals(clearedRow.Tag, "Icons") && !clearedRow.IsSelected,
+                "Clearing selection must remove the overlay and single-selection presentation.");
+            var originalSize = fence.Config.PortalIconSize;
+            var originalSpacing = fence.Config.PortalItemSpacing;
+            for (var update = 0; update < 100; update++)
+            {
+                fence.Config.PortalViewMode = update % 2 == 0 ? "List" : "Icons";
+                fence.Config.PortalIconSize = update % 2 == 0 ? 24 : 72;
+                fence.ApplyPortalViewForTesting();
+            }
+            Assert(PumpDispatcherUntil(() => view.ItemContainerGenerator.ContainerFromIndex(0) is System.Windows.Controls.ListViewItem row &&
+                Math.Abs(row.Width - 116) < 0.1 && Math.Abs(row.Height - 130) < 0.1, TimeSpan.FromSeconds(3)),
+                "Coalesced layout updates must apply the latest mode and icon size to visible items.");
+            fence.SelectItemsForTesting(0, 1);
+            view.ScrollIntoView(view.Items[599]);
+            window.UpdateLayout();
+            Assert(PumpDispatcherUntil(() => view.ItemContainerGenerator.ContainerFromIndex(599) is System.Windows.Controls.ListViewItem row &&
+                row.Width == 116 && row.Height == 130 && Equals(row.Tag, "Icons"), TimeSpan.FromSeconds(3)),
+                "Scrolling must apply the latest icon size to newly realized items.");
+            view.ScrollIntoView(view.Items[0]);
+            window.UpdateLayout();
+            Assert(PumpDispatcherUntil(() => view.ItemContainerGenerator.ContainerFromIndex(0) is System.Windows.Controls.ListViewItem row &&
+                row.IsSelected && Equals(row.Tag, "Icons"), TimeSpan.FromSeconds(3)) && view.SelectedItems.Count == 2,
+                "Multi-selection and its presentation must survive scrolling out and back.");
+            fence.SelectItemForTesting(1);
+            view.ScrollIntoView(view.Items[599]);
+            window.UpdateLayout();
+            view.ScrollIntoView(view.Items[1]);
+            window.UpdateLayout();
+            Assert(PumpDispatcherUntil(() => view.ItemContainerGenerator.ContainerFromIndex(1) is System.Windows.Controls.ListViewItem row &&
+                row.IsSelected && Equals(row.Tag, "SingleSelectedIcon"), TimeSpan.FromSeconds(3)),
+                "A single selection must regain its expanded-label presentation after scrolling back.");
+            for (var update = 0; update < 101; update++)
+            {
+                fence.Config.PortalViewMode = update % 2 == 0 ? "List" : "Icons";
+                fence.Config.PortalItemSpacing = update % 2 == 0 ? 8 : 0;
+                fence.ApplyPortalViewForTesting();
+            }
+            view.ScrollIntoView(view.Items[599]);
+            window.UpdateLayout();
+            Assert(PumpDispatcherUntil(() => view.ItemContainerGenerator.ContainerFromIndex(599) is System.Windows.Controls.ListViewItem row &&
+                row.Height == 30 && row.Margin == new System.Windows.Thickness(8) && Equals(row.Tag, "List"), TimeSpan.FromSeconds(3)) &&
+                !fence.ListTemplateContainsIconsForTesting && view.SelectedItems.Count == 1,
+                "Rapid switching ending in List must use the latest spacing and preserve selection on newly visible rows.");
+            fence.Config.PortalViewMode = "Icons";
+            fence.Config.PortalItemSpacing = originalSpacing;
+            fence.Config.PortalIconSize = originalSize;
+            fence.ApplyPortalViewForTesting();
+            view.ScrollIntoView(view.Items[0]);
+            window.UpdateLayout();
+            Assert(PumpDispatcherUntil(() => view.ItemContainerGenerator.ContainerFromIndex(0) is System.Windows.Controls.ListViewItem row &&
+                Math.Abs(row.Width - (originalSize + 44)) < 0.1, TimeSpan.FromSeconds(3)), "Original icon size must restore.");
+            window.UpdateLayout();
             var offsetBeforeDragWheel = fence.VerticalScrollOffsetForTesting;
             Assert(fence.ScrollItemsDuringDrag(-120),
                 "A Fence with a realized ScrollViewer must accept wheel input during an OLE drag.");
@@ -842,17 +982,27 @@ static void TestLargeFolderVirtualization(string root)
             var offsetBeforeRefresh = fence.VerticalScrollOffsetForTesting;
             Assert(offsetBeforeRefresh > 0, "Scroll preservation test must start below the top.");
             File.WriteAllText(Path.Combine(folder, "newly-dropped.txt"), "new item");
-            fence.LoadFolderItems();
+            WaitForFolderLoad(fence);
             window.UpdateLayout();
             Assert(fence.LoadedItemsForTesting.Count == 601 &&
                    Math.Abs(fence.VerticalScrollOffsetForTesting - offsetBeforeRefresh) < 1,
                 "Refreshing after a dropped file must update contents without resetting scroll position.");
             File.Delete(Path.Combine(folder, "newly-dropped.txt"));
-            fence.LoadFolderItems();
+            WaitForFolderLoad(fence);
             window.UpdateLayout();
             Assert(fence.LoadedItemsForTesting.Count == 600 &&
                    Math.Abs(fence.VerticalScrollOffsetForTesting - offsetBeforeRefresh) < 1,
                 "Refreshing after moving a file out must preserve the source Fence scroll position.");
+            var pasteSource = Path.Combine(root, "zz-pasted-at-bottom.txt");
+            File.WriteAllText(pasteSource, "paste scrolling verification");
+            var pasteTask = fence.PasteFilesAsync([pasteSource], false);
+            Assert(PumpDispatcherUntil(() => pasteTask.IsCompleted, TimeSpan.FromSeconds(10)), "Paste must complete.");
+            pasteTask.GetAwaiter().GetResult();
+            window.UpdateLayout();
+            var selectedPasted = ((System.Windows.Controls.ListView)fence.FindName("ItemsList")).SelectedItem as FolderItem;
+            Assert(fence.SelectedItemCountForTesting == 1 && selectedPasted?.FullPath == Path.Combine(folder, "zz-pasted-at-bottom.txt") &&
+                   fence.VerticalScrollOffsetForTesting > offsetBeforeRefresh,
+                "Pasting a file near the end of a large folder must select it and scroll it into view.");
         }
         catch (Exception ex) { failure = ex; }
         finally
@@ -2496,7 +2646,7 @@ static void TestFenceControlBindingAndLayout(string root)
             };
             control = new FenceControl(config);
             control.SetLocalization(new LocalizationService());
-            control.LoadFolderItems();
+            WaitForFolderLoad(control);
 
             var loadedItems = control.LoadedItemsForTesting;
             Assert(loadedItems.Any(item => item.FullPath == filePath), "Fence control should bind the real file FullPath.");
@@ -2540,6 +2690,7 @@ static void TestFenceControlBindingAndLayout(string root)
                 $"The Fence preview-drop handler must accept nested ListView file data and move it into the target folder. " +
                 $"target={File.Exists(previewDropTarget)}, source={File.Exists(previewDropSource)}, handled={previewDropEvent.Handled}, effects={previewDropEvent.Effects}");
             var tabDragPreview = control.CreateTabDragPreviewForTesting();
+            if (FenceControl.GetTabDragPreviewFenceForTesting(tabDragPreview) is FenceControl loadingPreview) WaitForFolderLoad(loadingPreview);
             Assert(FenceControl.GetTabDragPreviewFenceForTesting(tabDragPreview) is FenceControl
                    {
                        Width: > 0,
@@ -2569,7 +2720,7 @@ static void TestFenceControlBindingAndLayout(string root)
             };
             var desktopGroup = new FenceControl(desktopGroupConfig);
             desktopGroup.SetLocalization(new LocalizationService());
-            desktopGroup.LoadFolderItems();
+            WaitForFolderLoad(desktopGroup);
             Assert(desktopGroup.LoadedItemsForTesting.Count == 1, "Desktop group should render only assigned desktop items.");
             Assert(desktopGroup.LoadedItemsForTesting.Single().FullPath == filePath, "Desktop group should render its assigned item.");
             Assert(!desktopGroup.HasFolderWatcherForTesting,
@@ -2750,7 +2901,7 @@ static void TestFenceControlBindingAndLayout(string root)
                 Width = 300,
                 Height = 220
             });
-            secondFence.LoadFolderItems();
+            WaitForFolderLoad(secondFence);
             control.SelectItemForTesting(0);
             control.UpdateLayout();
             Assert(control.ExpandedOverlayAllowsUnderlyingItemSelectionForTesting(),
@@ -2988,7 +3139,7 @@ static void TestFenceControlBindingAndLayout(string root)
             var restoredConfig = restoredAppConfig.Fences.Single();
             restoredControl = new FenceControl(restoredConfig);
             restoredControl.SetLocalization(new LocalizationService { Language = restoredAppConfig.Language });
-            restoredControl.LoadFolderItems();
+            WaitForFolderLoad(restoredControl);
             var restoredCanvas = new System.Windows.Controls.Canvas();
             restoredCanvas.Children.Add(restoredControl);
             System.Windows.Controls.Canvas.SetLeft(restoredControl, restoredConfig.Left);
@@ -3311,4 +3462,17 @@ static void Assert(bool condition, string message)
     {
         throw new InvalidOperationException(message);
     }
+}
+
+static void WaitForFolderLoad(FenceControl fence)
+{
+    var task = fence.LoadFolderItemsAsync();
+    while (!task.IsCompleted)
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => frame.Continue = false));
+        Dispatcher.PushFrame(frame);
+        Thread.Sleep(1);
+    }
+    task.GetAwaiter().GetResult();
 }

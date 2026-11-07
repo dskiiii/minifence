@@ -11,6 +11,7 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using MiniFences.Models;
 using MiniFences.Services;
+using ListViewItem = System.Windows.Controls.ListViewItem;
 using Forms = System.Windows.Forms;
 
 namespace MiniFences;
@@ -275,7 +276,6 @@ public partial class FenceControl : System.Windows.Controls.UserControl
         {
             _refreshTimer.Stop();
             LoadFolderItems();
-            ContentRefreshed?.Invoke(this, EventArgs.Empty);
         };
         Width = Config.Width;
         Height = Config.Height;
@@ -288,7 +288,7 @@ public partial class FenceControl : System.Windows.Controls.UserControl
                 ApplyPortalView();
         };
         Loaded += (_, _) => LoadFolderItems();
-        Unloaded += (_, _) => StopFolderWatcher();
+        Unloaded += (_, _) => { ++_loadVersion; StopFolderWatcher(); StopIconLoading(); };
     }
 
     public void SetLocalization(LocalizationService localization)
@@ -1331,109 +1331,132 @@ public partial class FenceControl : System.Windows.Controls.UserControl
 
     private string? _lastScrollContentPath;
 
-    public void LoadFolderItems()
+    private int _loadVersion;
+    private readonly SemaphoreSlim _loadGate = new(1, 1);
+    private Task _pendingLoad = Task.CompletedTask;
+    internal Task PendingLoad => _pendingLoad;
+    public void LoadFolderItems() => _ = LoadFolderItemsAsync();
+
+    public Task LoadFolderItemsAsync()
     {
-        var contentPath = GetPortalPath();
-        var viewer = FindVisualChild<ScrollViewer>(ItemsList);
-        var preserveScroll = string.Equals(_lastScrollContentPath, contentPath, StringComparison.OrdinalIgnoreCase);
-        var vertical = preserveScroll ? viewer?.VerticalOffset ?? 0 : 0;
-        var horizontal = preserveScroll ? viewer?.HorizontalOffset ?? 0 : 0;
-        LoadFolderItemsCore();
-        _lastScrollContentPath = GetPortalPath();
-        if (!string.Equals(contentPath, _lastScrollContentPath, StringComparison.OrdinalIgnoreCase))
-            vertical = horizontal = 0;
+        var previous = SynchronizationContext.Current;
+        Task task;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher));
+            task = LoadFolderItemsCoreAsync();
+            _pendingLoad = task;
+        }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+        return WaitForLatestLoadAsync(task);
+    }
+    private async Task WaitForLatestLoadAsync(Task task)
+    {
+        while (true)
+        {
+            await task;
+            if (ReferenceEquals(task, _pendingLoad)) return;
+            task = _pendingLoad;
+        }
+    }
+    private async Task LoadFolderItemsCoreAsync()
+    {
+        var version = ++_loadVersion;
+        var path = GetPortalPath();
+        var root = Config.FolderPath;
+        var desktop = Config.IsDesktopGroup;
+        var assigned = Config.AssignedPaths.ToArray();
+        await _loadGate.WaitAsync();
+        try
+        {
+            if (version != _loadVersion) return;
+            var result = await Task.Run(() =>
+            {
+                if (desktop) return (Path: path, Items: _folderItemService.LoadAssignedItems(assigned), Error: (string?)null);
+                var actual = Directory.Exists(path) ? path : root;
+                _folderItemService.TryLoadItems(actual, out var items, out var error);
+                return (Path: actual, Items: items, Error: error);
+            });
+            if (version != _loadVersion || !string.Equals(path, GetPortalPath(), StringComparison.OrdinalIgnoreCase)) return;
+            if (desktop && !assigned.SequenceEqual(Config.AssignedPaths, StringComparer.OrdinalIgnoreCase)) { LoadFolderItems(); return; }
+            if (_inlineRenameItem != null || _dropOperationInProgress || _pendingDragItem != null)
+            { _refreshTimer.Stop(); _refreshTimer.Start(); return; }
+            var sameFolder = string.Equals(_lastScrollContentPath, result.Path, StringComparison.OrdinalIgnoreCase);
+            var selected = sameFolder ? ItemsList.SelectedItems.OfType<FolderItem>().Select(i => i.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
+            var hadKeyboardFocus = ItemsList.IsKeyboardFocusWithin;
+            var focused = Keyboard.FocusedElement as DependencyObject;
+            var focusedItem = focused is null ? null : FindVisualParent<ListViewItem>(focused)?.Content as FolderItem;
+            var anchor = _selectionAnchorIndex >= 0 && _selectionAnchorIndex < ItemsList.Items.Count ? (ItemsList.Items[_selectionAnchorIndex] as FolderItem)?.FullPath : null;
+            var viewer = FindVisualChild<ScrollViewer>(ItemsList);
+            var vertical = sameFolder ? viewer?.VerticalOffset ?? 0 : 0;
+            var horizontal = sameFolder ? viewer?.HorizontalOffset ?? 0 : 0;
+            if (!desktop) { Config.PortalCurrentPath = result.Path; EnsureFolderWatcher(); }
+            else StopFolderWatcher();
+            _lastLoadError = result.Error;
+            var old = ItemsList.Items.OfType<FolderItem>().ToDictionary(i => i.FullPath, StringComparer.OrdinalIgnoreCase);
+            var items = ApplySort(result.Items).Select(item =>
+            {
+                if (old.TryGetValue(item.FullPath, out var previous) && previous.Name == item.Name &&
+                    previous.Size == item.Size && previous.ModifiedAt == item.ModifiedAt && previous.Kind == item.Kind)
+                    return previous;
+                if (old.TryGetValue(item.FullPath, out previous)) item.Icon = previous.Icon;
+                return item;
+            }).ToArray();
+            if (!ItemsList.Items.Cast<FolderItem>().SequenceEqual(items)) ItemsList.ItemsSource = items;
+            foreach (var item in items.Where(i => selected.Contains(i.FullPath)))
+                if (!ItemsList.SelectedItems.Contains(item)) ItemsList.SelectedItems.Add(item);
+            _selectionAnchorIndex = Array.FindIndex(items, i => string.Equals(i.FullPath, anchor, StringComparison.OrdinalIgnoreCase));
+            if (desktop)
+            {
+                Config.AssignedPaths = items.Select(i => i.FullPath).ToList();
+                if (!assigned.SequenceEqual(Config.AssignedPaths, StringComparer.OrdinalIgnoreCase)) Changed?.Invoke(this, EventArgs.Empty);
+            }
+            _lastScrollContentPath = result.Path;
+            ContentArea.IsHitTestVisible = true;
+            ItemsList.Visibility = Visibility.Visible;
+            if (desktop) { PortalNavigationBar.Visibility = Visibility.Collapsed; StatusText.Visibility = Config.ShowPath ? Visibility.Visible : Visibility.Collapsed; }
+            else UpdatePortalNavigation();
+            ApplyPortalView(); UpdateStatusText();
+            if (!IsListMode()) BeginAsyncIconLoad(items);
+            else StopIconLoading();
+            if (IsLoaded)
+            {
+                ItemsList.UpdateLayout();
+                viewer = FindVisualChild<ScrollViewer>(ItemsList);
+                viewer?.ScrollToVerticalOffset(vertical); viewer?.ScrollToHorizontalOffset(horizontal);
+                if (sameFolder && focusedItem != null && hadKeyboardFocus && ItemsList.IsKeyboardFocusWithin)
+                {
+                    var item = items.FirstOrDefault(i => string.Equals(i.FullPath, focusedItem.FullPath, StringComparison.OrdinalIgnoreCase));
+                    if (item != null && ItemsList.ItemContainerGenerator.ContainerFromItem(item) is ListViewItem container) container.Focus();
+                }
+                UpdateExpandedItemLabelOverlay();
+            }
+            ContentRefreshed?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex) { AppLogger.LogException("Folder refresh failed", ex); }
+        finally { _loadGate.Release(); }
+    }
+
+    internal void SelectPastedItems(IEnumerable<string> paths)
+    {
+        var wanted = paths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var matches = ItemsList.Items.OfType<FolderItem>().Where(i => wanted.Contains(i.FullPath)).ToArray();
+        if (matches.Length == 0) return;
+        var hadFocus = ItemsList.IsKeyboardFocusWithin;
+        ItemSelectionRequested?.Invoke(this, EventArgs.Empty);
+        ItemsList.SelectedItems.Clear();
+        foreach (var item in matches) ItemsList.SelectedItems.Add(item);
+        _selectionAnchorIndex = ItemsList.Items.IndexOf(matches[0]);
+        ItemsList.ScrollIntoView(matches[0]);
         if (IsLoaded)
         {
             ItemsList.UpdateLayout();
-            viewer = FindVisualChild<ScrollViewer>(ItemsList);
-            viewer?.ScrollToVerticalOffset(vertical);
-            viewer?.ScrollToHorizontalOffset(horizontal);
-            ItemsList.UpdateLayout();
-            UpdateExpandedItemLabelOverlay();
+            if (hadFocus) (ItemsList.ItemContainerGenerator.ContainerFromItem(matches[0]) as ListViewItem)?.Focus();
         }
+        UpdateExpandedItemLabelOverlay();
     }
 
-    private void LoadFolderItemsCore()
-    {
-        if (Config.IsDesktopGroup)
-        {
-            StatusText.Visibility = Config.ShowPath ? Visibility.Visible : Visibility.Collapsed;
-            ItemsList.Visibility = Visibility.Visible;
-            ContentArea.IsHitTestVisible = true;
-            var previousPaths = Config.AssignedPaths.ToArray();
-            var existingItems = _folderItemService.LoadAssignedItems(Config.AssignedPaths);
-            Config.AssignedPaths = existingItems.Select(item => item.FullPath).ToList();
-            // DesktopGroup contents are refreshed by MainWindow's shared personal/public desktop watchers.
-            // Creating one watcher per Fence causes duplicate reload storms and handle growth.
-            StopFolderWatcher();
-            _lastLoadError = null;
-            ItemsList.ItemsSource = ApplySort(existingItems);
-            if (!IsListMode()) BeginAsyncIconLoad(ItemsList.ItemsSource.Cast<FolderItem>().ToArray());
-            ApplyPortalView();
-            AppLogger.Log($"Loading desktop group '{Config.Title}' with {existingItems.Count} assigned item(s).");
-            UpdateStatusText();
-            if (!previousPaths.SequenceEqual(Config.AssignedPaths, StringComparer.OrdinalIgnoreCase)) Changed?.Invoke(this, EventArgs.Empty);
-            return;
-        }
-
-
-        StatusText.Visibility = Visibility.Collapsed;
-        PortalNavigationBar.Visibility = Visibility.Visible;
-        ItemsList.Visibility = Visibility.Visible;
-        ContentArea.IsHitTestVisible = true;
-
-        var portalPath = GetPortalPath();
-        if (!System.IO.Directory.Exists(portalPath))
-        {
-            Config.PortalCurrentPath = Config.FolderPath;
-            portalPath = Config.FolderPath;
-            AutoOrganizerService.TryEnsureManagedCategoryFolder(portalPath, out _, out _);
-        }
-
-        if (!System.IO.Directory.Exists(portalPath))
-        {
-            AppLogger.Log($"Fence folder missing: {portalPath}");
-            StopFolderWatcher();
-            ItemsList.ItemsSource = Array.Empty<FolderItem>();
-            _lastLoadError = $"Path does not exist: {portalPath}";
-            UpdateStatusText();
-            UpdatePortalNavigation();
-            return;
-        }
-
-        EnsureFolderWatcher();
-        AppLogger.Log($"Loading Fence '{Config.Title}' from folder: {portalPath}");
-        if (!_folderItemService.TryLoadItems(portalPath, out var items, out var error))
-        {
-            _lastLoadError = error;
-            ItemsList.ItemsSource = Array.Empty<FolderItem>();
-            UpdateStatusText();
-            return;
-        }
-
-        _lastLoadError = null;
-        ItemsList.ItemsSource = ApplySort(items);
-        if (!IsListMode()) BeginAsyncIconLoad(ItemsList.ItemsSource.Cast<FolderItem>().ToArray());
-        ApplyPortalView();
-        UpdatePortalNavigation();
-        UpdateStatusText();
-    }
-
-    private string GetPortalPath()
-    {
-        if (Config.IsDesktopGroup || string.IsNullOrWhiteSpace(Config.PortalCurrentPath)) return Config.FolderPath;
-        try
-        {
-            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Config.FolderPath));
-            var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Config.PortalCurrentPath));
-            var relative = Path.GetRelativePath(root, current);
-            return relative != ".." &&
-                   !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-                ? current
-                : root;
-        }
-        catch { return Config.FolderPath; }
-    }
+    private string GetPortalPath() => FolderItemService.GetCurrentFolder(Config);
 
     private void NavigatePortal(string path, bool addToHistory)
     {
@@ -1535,6 +1558,7 @@ public partial class FenceControl : System.Windows.Controls.UserControl
         Config.PortalViewMode = mode;
         AppLogger.Log($"Fence '{Config.Title}' view mode changed to {Config.PortalViewMode}.");
         ApplyPortalView();
+        if (IsListMode()) StopIconLoading();
         if (wasListMode && !IsListMode() && ItemsList.ItemsSource is not null)
         {
             // List mode intentionally skips shell icon extraction. Switching
@@ -1573,6 +1597,8 @@ public partial class FenceControl : System.Windows.Controls.UserControl
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    private bool _portalViewRefreshPending;
+
     private void ApplyPortalView()
     {
         var listMode = IsListMode();
@@ -1581,26 +1607,29 @@ public partial class FenceControl : System.Windows.Controls.UserControl
             : _iconItemTemplate;
         PortalIconsViewMenuItem.IsChecked = !listMode;
         PortalListViewMenuItem.IsChecked = listMode;
+        if (_portalViewRefreshPending) return;
+        _portalViewRefreshPending = true;
         Dispatcher.BeginInvoke(() =>
         {
-            var layout = GetPortalItemLayout(listMode, ItemsList.ActualWidth, Config.PortalIconSize, Config.PortalItemSpacing);
+            _portalViewRefreshPending = false;
+            var currentListMode = IsListMode();
+            var layout = GetPortalItemLayout(currentListMode, ItemsList.ActualWidth, Config.PortalIconSize, Config.PortalItemSpacing);
             if (FindVisualChild<Controls.VirtualizingWrapPanel>(ItemsList) is { } panel)
             {
                 panel.ItemWidth = layout.PanelWidth;
                 panel.ItemHeight = layout.PanelHeight;
             }
-            for (var index = 0; index < ItemsList.Items.Count; index++)
+            foreach (var container in FindVisualChildren<System.Windows.Controls.ListViewItem>(ItemsList))
             {
-                if (ItemsList.ItemContainerGenerator.ContainerFromIndex(index) is not System.Windows.Controls.ListViewItem container) continue;
                 container.Width = layout.ContainerWidth;
                 container.Height = layout.ContainerHeight;
                 container.Margin = new Thickness(Config.PortalItemSpacing);
                 container.Tag = GetItemPresentationTag(
-                    listMode,
+                    currentListMode,
                     container.IsSelected,
                     ItemsList.SelectedItems.Count);
             }
-            if (!listMode)
+            if (!currentListMode)
                 foreach (var image in FindVisualChildren<System.Windows.Controls.Image>(ItemsList))
                     image.Width = image.Height = Config.PortalIconSize;
             else
@@ -1635,8 +1664,9 @@ public partial class FenceControl : System.Windows.Controls.UserControl
 
     private void BeginAsyncIconLoad(IReadOnlyList<FolderItem> items)
     {
-        _iconLoadCancellation?.Cancel();
-        _iconLoadCancellation?.Dispose();
+        StopIconLoading();
+        items = items.Where(item => !item.HasLoadedShellIcon).ToArray();
+        if (items.Count == 0) return;
         _iconLoadCancellation = new CancellationTokenSource();
         var token = _iconLoadCancellation.Token;
         _ = _folderItemService.LoadIconsAsync(items, (item, icon) =>
@@ -1644,13 +1674,20 @@ public partial class FenceControl : System.Windows.Controls.UserControl
             if (icon is null || token.IsCancellationRequested) return;
             Dispatcher.BeginInvoke(() =>
             {
-                if (!token.IsCancellationRequested) item.Icon = icon;
+                if (!token.IsCancellationRequested) { item.Icon = icon; item.HasLoadedShellIcon = true; }
             }, DispatcherPriority.Background);
         }, token).ContinueWith(task =>
         {
             if (task.Exception is not null && !token.IsCancellationRequested)
                 AppLogger.LogException("Asynchronous icon loading failed.", task.Exception.GetBaseException());
         }, TaskScheduler.Default);
+    }
+
+    private void StopIconLoading()
+    {
+        _iconLoadCancellation?.Cancel();
+        _iconLoadCancellation?.Dispose();
+        _iconLoadCancellation = null;
     }
 
     public void SyncConfigFromLayout()
@@ -1692,8 +1729,10 @@ public partial class FenceControl : System.Windows.Controls.UserControl
 
     internal void StopForTesting()
     {
+        ++_loadVersion;
         _refreshTimer.Stop();
         StopFolderWatcher();
+        StopIconLoading();
     }
 
     public void ClampToParentBounds()
@@ -2049,17 +2088,15 @@ public partial class FenceControl : System.Windows.Controls.UserControl
         {
             CommitInlineRename();
         }
-        UpdateItemSelectionPresentationTags();
-        Dispatcher.BeginInvoke(UpdateExpandedItemLabelOverlay, DispatcherPriority.Render);
+        RequestItemSelectionPresentationUpdate();
     }
 
     private void UpdateItemSelectionPresentationTags()
     {
         var listMode = IsListMode();
         var selectedCount = ItemsList.SelectedItems.Count;
-        for (var index = 0; index < ItemsList.Items.Count; index++)
+        foreach (var container in FindVisualChildren<System.Windows.Controls.ListViewItem>(ItemsList))
         {
-            if (ItemsList.ItemContainerGenerator.ContainerFromIndex(index) is not System.Windows.Controls.ListViewItem container) continue;
             container.Tag = GetItemPresentationTag(listMode, container.IsSelected, selectedCount);
         }
     }
@@ -2077,7 +2114,23 @@ public partial class FenceControl : System.Windows.Controls.UserControl
         listMode ? "List" : isSelected && selectedCount == 1 ? "SingleSelectedIcon" : "Icons";
 
     private void ItemsList_ScrollChanged(object sender, ScrollChangedEventArgs e) =>
-        Dispatcher.BeginInvoke(UpdateExpandedItemLabelOverlay, DispatcherPriority.Render);
+        RequestItemSelectionPresentationUpdate();
+
+    private bool _itemSelectionPresentationUpdatePending;
+
+    private void RequestItemSelectionPresentationUpdate()
+    {
+        // A range selection or paste can change selection hundreds of times in one turn.
+        // Render the final selection once, while keeping the actual selection synchronous.
+        if (_itemSelectionPresentationUpdatePending) return;
+        _itemSelectionPresentationUpdatePending = true;
+        Dispatcher.BeginInvoke(() =>
+        {
+            _itemSelectionPresentationUpdatePending = false;
+            UpdateItemSelectionPresentationTags();
+            UpdateExpandedItemLabelOverlay();
+        }, DispatcherPriority.Render);
+    }
 
     private void ItemLabelOverlayCanvas_SizeChanged(object sender, SizeChangedEventArgs e) =>
         UpdateExpandedItemLabelOverlay();
@@ -2090,9 +2143,8 @@ public partial class FenceControl : System.Windows.Controls.UserControl
             ExpandedItemLabelOverlay.Visibility = Visibility.Collapsed;
             return;
         }
-        var selectedItems = ItemsList.SelectedItems.OfType<FolderItem>().ToArray();
-        if (!ShouldShowExpandedSelectionLabel(selectedItems.Length) ||
-            selectedItems[0] is not { } item ||
+        if (!ShouldShowExpandedSelectionLabel(ItemsList.SelectedItems.Count) ||
+            ItemsList.SelectedItem is not FolderItem item ||
             ItemsList.ItemContainerGenerator.ContainerFromItem(item) is not System.Windows.Controls.ListViewItem container)
         {
             SetCompactItemNameVisibility(null);
@@ -3180,8 +3232,48 @@ public partial class FenceControl : System.Windows.Controls.UserControl
         }
     }
 
-    private void ItemsList_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    internal async Task PasteFilesAsync(string[] paths, bool cut)
     {
+        if (_dropOperationInProgress || paths.Length == 0) return;
+        var destination = Config.IsDesktopGroup ? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory) : GetPortalPath();
+        var assigned = Config.IsDesktopGroup && cut ? paths.Where(IsDirectChildOfDesktopRoot).ToArray() : [];
+        var transfer = paths.Except(assigned, StringComparer.OrdinalIgnoreCase).ToArray();
+        var operation = cut ? FolderTransferOperation.Move : FolderTransferOperation.Copy;
+        var result = await RunDropOperationAsync(() => ActionHistory is null
+            ? Task.Run(() => _folderItemService.TransferIntoFolder(transfer, destination, operation))
+            : ActionHistory.ExecuteFileTransferAsync(cut ? "剪切粘贴文件" : "复制粘贴文件", _folderItemService, transfer, destination, operation));
+        if (Config.IsDesktopGroup)
+        {
+            var all = assigned.Concat(result.MovedPaths).ToArray();
+            if (all.Length > 0) DesktopItemsAssigned?.Invoke(this, new DesktopItemsAssignedEventArgs(all, Config.AssignedPaths.Count));
+        }
+        if (cut) FileClipboardService.CompleteCut(paths, assigned.Concat(result.Moves?.Select(m => m.SourcePath) ?? []));
+        ItemsChanged?.Invoke(this, EventArgs.Empty);
+        // Let the host apply desktop memberships and schedule its refresh first.
+        await Dispatcher.InvokeAsync(() => {}, DispatcherPriority.Background);
+        await LoadFolderItemsAsync();
+        if (Config.IsDesktopGroup || string.Equals(GetPortalPath(), destination, StringComparison.OrdinalIgnoreCase))
+            SelectPastedItems(assigned.Concat(result.MovedPaths));
+        if (result.Errors.Count > 0) System.Windows.MessageBox.Show(BuildMoveSummary(result), "MiniFences", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    private async void ItemsList_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.C or Key.X or Key.V)
+        {
+            e.Handled = true;
+            try
+            {
+                if (e.Key == Key.V)
+                {
+                    var content = FileClipboardService.Read(System.Windows.Clipboard.GetDataObject());
+                    await PasteFilesAsync(content.Paths, content.Cut);
+                }
+                else FileClipboardService.Write(GetSelectedItems().Where(i => !FolderItemService.IsShellNamespacePath(i.FullPath)).Select(i => i.FullPath).ToArray(), e.Key == Key.X);
+            }
+            catch (Exception ex) { System.Windows.MessageBox.Show(ex.Message, "MiniFences"); }
+            return;
+        }
         if (e.Key == Key.A && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
         {
             ItemsList.SelectAll();
@@ -3380,24 +3472,9 @@ public partial class FenceControl : System.Windows.Controls.UserControl
 
     private void OpenBoundFolderMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        AutoOrganizerService.TryEnsureManagedCategoryFolder(Config.FolderPath, out _, out _);
-        if (!System.IO.Directory.Exists(Config.FolderPath))
-        {
-            System.Windows.MessageBox.Show(_loc.T("BoundFolderMissing"), "MiniFences", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
-
-        try
-        {
-            Process.Start(new ProcessStartInfo(Config.FolderPath)
-            {
-                UseShellExecute = true
-            });
-        }
-        catch (Exception ex)
-        {
-            System.Windows.MessageBox.Show(string.Format(_loc.T("CouldNotOpenFolder"), ex.Message), "MiniFences", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+        if (!_folderItemService.TryOpenCurrentFolder(Config, out var error))
+            System.Windows.MessageBox.Show(string.Format(_loc.T("CouldNotOpenFolder"), error),
+                "MiniFences", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private void EnsureFolderWatcher()

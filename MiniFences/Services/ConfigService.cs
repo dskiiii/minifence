@@ -25,6 +25,25 @@ public sealed class ConfigService
             : configPath;
     }
 
+    public void ExportConfiguration(AppConfig config, string path)
+    {
+        var backup = new ConfigurationBackup(1, config);
+        File.WriteAllText(path, JsonSerializer.Serialize(backup, JsonOptions));
+    }
+
+    public AppConfig ReadConfigurationBackup(string path)
+    {
+        if (new FileInfo(path).Length > 16 * 1024 * 1024)
+            throw new InvalidDataException("Configuration backup is too large.");
+        var backup = JsonSerializer.Deserialize<ConfigurationBackup>(File.ReadAllText(path));
+        if (backup?.FormatVersion != 1 || backup.Config?.Fences is null ||
+            backup.Config.Fences.Any(fence => fence is null))
+            throw new InvalidDataException("Invalid MiniFences configuration backup.");
+        return Normalize(backup.Config);
+    }
+
+    private sealed record ConfigurationBackup(int FormatVersion, AppConfig Config);
+
     public AppConfig Load()
     {
         var backupPath = ConfigPath + ".bak";

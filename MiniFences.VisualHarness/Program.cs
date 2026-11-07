@@ -415,7 +415,7 @@ internal static class Program
         if (mode == "tabdrag")
         {
             config.TabGroupId = "visual-tab-drag";
-            fence.AllowTabDetachWithoutShiftForTesting = true;
+            // Tab detachment follows the production Shift-drag gesture.
             fence.SetTabStatus(2, 0, ["Desktop", "Downloads"], useTabStrip: true);
             fence.TabDetachRequested += (_, point) =>
                 Application.Current.Dispatcher.BeginInvoke(() =>

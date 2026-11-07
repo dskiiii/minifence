@@ -25,13 +25,31 @@ public sealed class StartupService
         }
 
         var updatedValue = BuildStartupCommand();
-        if (string.Equals(currentValue, updatedValue, StringComparison.OrdinalIgnoreCase))
+        if (!ShouldRefreshStartupCommand(currentValue, updatedValue, File.Exists))
         {
             return;
         }
 
         key.SetValue(AppName, updatedValue);
         AppLogger.Log($"Startup path refreshed: {updatedValue}");
+    }
+
+    internal static bool ShouldRefreshStartupCommand(string currentValue, string updatedValue,
+        Func<string, bool> fileExists)
+    {
+        if (string.IsNullOrWhiteSpace(currentValue) ||
+            string.Equals(currentValue, updatedValue, StringComparison.OrdinalIgnoreCase)) return false;
+
+        // A second portable copy or a development build must not take over an
+        // existing installation's startup entry. Only repair a missing apphost.
+        // Explicitly enabling startup in Settings still selects the current copy.
+        var command = currentValue.Trim();
+        if (!command.StartsWith('"')) return false;
+        var end = command.IndexOf('"', 1);
+        if (end <= 1) return false;
+        var executable = command[1..end];
+        return string.Equals(Path.GetFileName(executable), "MiniFences.exe", StringComparison.OrdinalIgnoreCase) &&
+               !fileExists(executable);
     }
 
     public void SetEnabled(bool enabled)

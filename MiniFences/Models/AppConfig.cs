@@ -2,6 +2,7 @@ namespace MiniFences.Models;
 
 public sealed class AppConfig
 {
+    public bool EnableAutomaticUpdates { get; set; } = true;
     public int CurrentPage { get; set; }
     public int PageCount { get; set; } = 1;
     public bool FencesHidden { get; set; }

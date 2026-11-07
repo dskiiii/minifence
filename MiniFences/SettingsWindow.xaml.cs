@@ -501,6 +501,12 @@ public partial class SettingsWindow : Window
         TabsNav.Content = loc.T("Tabs");
         PersonalizeNav.Content = loc.T("FenceAppearance");
         var chinese = string.Equals(loc.Language, LocalizationService.Chinese, StringComparison.OrdinalIgnoreCase);
+        AutomaticUpdatesCheckBox.Content = chinese ? "自动检查更新" : "Automatically check for updates";
+        AutomaticUpdatesCheckBox.IsChecked = _mainWindow.AutomaticUpdatesEnabled;
+        ExportConfigurationButton.Content = chinese ? "导出设置与当前布局" : "Export settings and current layout";
+        ImportConfigurationButton.Content = chinese ? "导入设置与当前布局" : "Import settings and current layout";
+        AdvancedTabsExpander.Header = chinese ? "高级外观" : "Advanced appearance";
+        AdvancedRollupExpander.Header = chinese ? "高级贴边行为" : "Advanced edge behavior";
         HistoryNav.Content = chinese ? "操作历史" : "Action history";
         HistoryTitle.Text = chinese ? "操作历史" : "Action history";
         HistoryDescription.Text = chinese
@@ -880,7 +886,7 @@ public partial class SettingsWindow : Window
     {
         var chinese = string.Equals(_mainWindow.Localization.Language, LocalizationService.Chinese, StringComparison.OrdinalIgnoreCase);
         if (System.Windows.MessageBox.Show(this,
-            chinese ? "只清除操作记录，不会删除文件或修改当前布局。确定继续吗？" : "This only clears records; files and the current layout are unchanged. Continue?",
+            chinese ? "清除已结束的操作记录，保留进行中的传输记录。不会删除文件或修改布局。继续吗？" : "Clear finished records and keep active transfers? Files and the current layout are unchanged.",
             "MiniFences", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         _mainWindow.ClearActionHistory();
         ReloadHistory();
@@ -2220,6 +2226,29 @@ public partial class SettingsWindow : Window
             ListShowTypeCheckBox.IsChecked == true,
             ListShowSizeCheckBox.IsChecked == true,
             ListShowTimeCheckBox.IsChecked == true);
+    }
+
+    private void AutomaticUpdatesCheckBox_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_updatingControls) _mainWindow.SetAutomaticUpdates(AutomaticUpdatesCheckBox.IsChecked == true);
+    }
+    private void ExportConfigurationButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "MiniFences backup (*.json)|*.json", FileName = "MiniFences-backup.json" };
+        if (dialog.ShowDialog(this) != true) return;
+        try { _mainWindow.ExportConfiguration(dialog.FileName); }
+        catch (Exception ex) { System.Windows.MessageBox.Show(this, ex.Message, "MiniFences"); }
+    }
+    private void ImportConfigurationButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "MiniFences backup (*.json)|*.json" };
+        if (dialog.ShowDialog(this) != true) return;
+        var message = _mainWindow.Localization.IsChinese
+            ? "将替换设置与当前布局，自动备份现有配置并重启软件。不会移动源文件。继续吗？"
+            : "Replace settings and the current layout, back up the current configuration, and restart? Source files will not be moved.";
+        if (System.Windows.MessageBox.Show(this, message, "MiniFences", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        try { _mainWindow.ImportConfiguration(dialog.FileName); }
+        catch (Exception ex) { System.Windows.MessageBox.Show(this, ex.Message, "MiniFences"); }
     }
 
     private void CheckForUpdatesButton_Click(object sender, RoutedEventArgs e) =>
